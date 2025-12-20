@@ -1,11 +1,3 @@
-# Удалите старый файл
-rm bot/handlers.py
-
-# Создайте новый
-cat > bot/handlers.py << 'EOF'
-#!/usr/bin/env python3
-"""Обработчики команд бота Тайного Санты"""
-
 import logging
 from telegram import Update
 from telegram.ext import (
@@ -244,4 +236,3 @@ class BotHandlers:
             states={GET_WISHES: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_wishes)]},
             fallbacks=[CommandHandler("cancel", self.cancel)]
         )
-EOF
