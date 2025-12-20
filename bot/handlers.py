@@ -28,24 +28,18 @@ class BotHandlers:
     def __init__(self, db: SecretSantaDatabase):
         self.db = db
     
-    async def _show_main_menu(self, update_or_query, user_id: str = None, text: str = "Главное меню:"):
-        """Показывает главное меню с кнопками"""
-        if user_id is None:
-            user_id = str(update_or_query.from_user.id)
-        
+    async def _send_menu(self, chat_id, user_id: str, text: str = "Главное меню:", context: ContextTypes.DEFAULT_TYPE = None):
+        """Отправляет меню новым сообщением"""
         is_admin = self.db.is_admin(user_id)
         is_registered = self.db.get_participant(user_id) is not None
         reply_markup = get_main_keyboard(is_admin, is_registered)
         
-        if hasattr(update_or_query, 'edit_message_text'):
-            # Для callback query
-            await update_or_query.edit_message_text(text, reply_markup=reply_markup)
-        elif hasattr(update_or_query, 'message'):
-            # Для Update с message
-            await update_or_query.message.reply_text(text, reply_markup=reply_markup)
-        else:
-            # Для Update без message
-            await update_or_query.reply_text(text, reply_markup=reply_markup)
+        if context and context.bot:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup
+            )
     
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         """Обработчик команды /start"""
@@ -54,68 +48,68 @@ class BotHandlers:
         
         is_admin = self.db.is_admin(user_id)
         is_registered = self.db.get_participant(user_id) is not None
-        reply_markup = get_main_keyboard(is_admin, is_registered)
         
         if is_registered:
             participant = self.db.get_participant(user_id)
             welcome_text = (
                 f"С возвращением, {user.first_name}! 🎅\n\n"
                 f"Вы уже участвуете в Тайном Санте!\n"
-                f"Ваши пожелания: {participant['wishes']}\n\n"
-                "Что вы хотите сделать?"
+                f"Ваши пожелания: {participant['wishes']}"
             )
         else:
             welcome_text = (
                 f"Привет, {user.first_name}! 🎅\n\n"
-                "Добро пожаловать в бота для организации Тайного Санты!\n\n"
-                "Что ты хочешь сделать?"
+                "Добро пожаловать в бота для организации Тайного Санты!"
             )
         
-        await update.message.reply_text(welcome_text, reply_markup=reply_markup)
+        await update.message.reply_text(welcome_text)
+        # Отправляем меню новым сообщением
+        await self._send_menu(update.effective_chat.id, user_id, "Что вы хотите сделать?", context)
         return ConversationHandler.END
     
     async def handle_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Обработчик нажатий на кнопок"""
+        """Обработчик нажатий на кнопки"""
         query = update.callback_query
-        await query.answer()
+        await query.answer()  # Убираем "часики" у кнопки
         
         user_id = str(query.from_user.id)
         is_admin = self.db.is_admin(user_id)
         is_registered = self.db.get_participant(user_id) is not None
+        chat_id = query.message.chat_id
         
         if query.data == 'register':
-            await self._handle_register(query, user_id)
+            await self._handle_register(query, user_id, chat_id, context)
         elif query.data == 'change_wishes':
-            await self._handle_change_wishes(query, user_id)
+            await self._handle_change_wishes(query, user_id, chat_id, context)
         elif query.data == 'leave_santa':
-            await self._handle_leave_santa(query, user_id, is_admin)
+            await self._handle_leave_santa(query, user_id, is_admin, chat_id, context)
         elif query.data == 'list_participants':
-            await self._handle_list_participants(query)
+            await self._handle_list_participants(query, user_id, chat_id, context)
         elif query.data == 'do_draw':
-            await self._handle_do_draw(query, user_id, is_admin)
+            await self._handle_do_draw(query, user_id, is_admin, chat_id, context)
         elif query.data == 'send_results':
-            await self._handle_send_results(query, user_id, is_admin, context)
+            await self._handle_send_results(query, user_id, is_admin, chat_id, context)
         elif query.data == 'reset_draw':
-            await self._handle_reset_draw(query, user_id, is_admin)
+            await self._handle_reset_draw(query, user_id, is_admin, chat_id, context)
         elif query.data == 'show_stats':
-            await self._handle_show_stats(query, user_id, is_admin)
-        elif query.data == 'back_to_main':
-            await self._handle_back_to_main(query, is_admin, is_registered)
+            await self._handle_show_stats(query, user_id, is_admin, chat_id, context)
         elif query.data.startswith('confirm_'):
             await self._handle_confirmation(query, user_id, context, is_admin, is_registered)
         elif query.data == 'cancel_action':
-            await self._show_main_menu(query, user_id, "Действие отменено. Что дальше?")
+            await query.edit_message_text("❌ Действие отменено.")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
         elif query.data == 'cancel_leave':
-            await self._show_main_menu(query, user_id, "Хорошо, вы остаетесь в игре!")
+            await query.edit_message_text("✅ Хорошо, вы остаетесь в игре!")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
-    async def _handle_register(self, query, user_id: str):
+    async def _handle_register(self, query, user_id: str, chat_id: int, context):
         """Обработка регистрации нового участника"""
         if self.db.is_draw_done():
             await query.edit_message_text(
-                "❌ Жеребьевка уже проведена! Новые участники не могут присоединиться.\n"
-                "Если нужно начать заново, нажмите 'Сбросить жеребьевку'"
+                "❌ Жеребьевка уже проведена! Новые участники не могут присоединиться.\n\n"
+                "Если нужно начать заново, администратор может нажать 'Сбросить жеребьевку'"
             )
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         await query.edit_message_text(
@@ -123,13 +117,13 @@ class BotHandlers:
             "(что бы вы хотели получить)."
         )
     
-    async def _handle_change_wishes(self, query, user_id: str):
+    async def _handle_change_wishes(self, query, user_id: str, chat_id: int, context):
         """Обработка нажатия 'Поменять пожелания'"""
         if self.db.is_draw_done():
             await query.edit_message_text(
                 "❌ Жеребьевка уже проведена! Изменить пожелания нельзя."
             )
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         participant = self.db.get_participant(user_id)
@@ -139,13 +133,19 @@ class BotHandlers:
                 "Пожалуйста, отправьте мне свои новые пожелания для подарка."
             )
     
-    async def _handle_leave_santa(self, query, user_id: str, is_admin: bool):
+    async def _handle_leave_santa(self, query, user_id: str, is_admin: bool, chat_id: int, context):
         """Обработка нажатия 'Покинуть Тайного Санту'"""
         if self.db.is_draw_done():
             await query.edit_message_text(
                 "❌ Жеребьевка уже проведена! Покинуть игру нельзя."
             )
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
+            return
+        
+        participant = self.db.get_participant(user_id)
+        if not participant:
+            await query.edit_message_text("❌ Вы не участвуете в Тайном Санте.")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         if is_admin:
@@ -173,6 +173,7 @@ class BotHandlers:
                     "❌ Вы единственный участник! Если вы выйдете, игра удалится.\n\n"
                     "Хотите сбросить игру и начать заново?"
                 )
+                await self._send_menu(chat_id, user_id, "Что дальше?", context)
         else:
             # Обычный участник
             await query.edit_message_text(
@@ -186,12 +187,13 @@ class BotHandlers:
         user = update.effective_user
         wishes = update.message.text
         user_id = str(user.id)
+        chat_id = update.effective_chat.id
         
         if self.db.is_draw_done():
             await update.message.reply_text(
                 "❌ Жеребьевка уже проведена! Изменить пожелания нельзя."
             )
-            await self._show_main_menu(update, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return ConversationHandler.END
         
         # Проверяем минимальную длину пожеланий
@@ -237,8 +239,8 @@ class BotHandlers:
                 "❌ Произошла ошибка при сохранении данных. Попробуйте еще раз."
             )
         
-        # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ РЕГИСТРАЦИИ/ИЗМЕНЕНИЯ
-        await self._show_main_menu(update, user_id, "Что дальше?")
+        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+        await self._send_menu(chat_id, user_id, "Что дальше?", context)
         return ConversationHandler.END
     
     async def _notify_admin(self, admin_id: str, new_user, context):
@@ -257,10 +259,9 @@ class BotHandlers:
         except Exception as e:
             logger.error(f"Не удалось уведомить администратора: {e}")
     
-    async def _handle_list_participants(self, query):
+    async def _handle_list_participants(self, query, user_id: str, chat_id: int, context):
         """Обработка запроса списка участников"""
         participants = self.db.get_all_participants()
-        user_id = str(query.from_user.id)
         
         if not participants:
             await query.edit_message_text("📭 Пока нет участников.")
@@ -273,25 +274,25 @@ class BotHandlers:
             text += f"\nВсего участников: {len(participants)}"
             await query.edit_message_text(text)
         
-        # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ СПИСКА
-        await self._show_main_menu(query, user_id, "Что дальше?")
+        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+        await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
-    async def _handle_do_draw(self, query, user_id: str, is_admin: bool):
+    async def _handle_do_draw(self, query, user_id: str, is_admin: bool, chat_id: int, context):
         """Обработка жеребьевки"""
         if not is_admin:
             await query.edit_message_text("❌ Только администратор может проводить жеребьевку!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         participants = self.db.get_all_participants()
         if len(participants) < 2:
             await query.edit_message_text("❌ Нужно как минимум 2 участника для жеребьевки!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         if self.db.is_draw_done():
             await query.edit_message_text("❌ Жеребьевка уже проведена!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         # Запрашиваем подтверждение
@@ -302,16 +303,16 @@ class BotHandlers:
             reply_markup=get_confirmation_keyboard("draw")
         )
     
-    async def _handle_send_results(self, query, user_id: str, is_admin: bool, context):
+    async def _handle_send_results(self, query, user_id: str, is_admin: bool, chat_id: int, context):
         """Обработка рассылки результатов"""
         if not is_admin:
             await query.edit_message_text("❌ Только администратор может рассылать результаты!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         if not self.db.is_draw_done():
             await query.edit_message_text("❌ Сначала нужно провести жеребьевку!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         # Запрашиваем подтверждение
@@ -322,16 +323,16 @@ class BotHandlers:
             reply_markup=get_confirmation_keyboard("send_results")
         )
     
-    async def _handle_reset_draw(self, query, user_id: str, is_admin: bool):
+    async def _handle_reset_draw(self, query, user_id: str, is_admin: bool, chat_id: int, context):
         """Обработка сброса жеребьевки"""
         if not is_admin:
             await query.edit_message_text("❌ Только администратор может сбросить жеребьевку!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         if not self.db.is_draw_done():
             await query.edit_message_text("❌ Жеребьевка еще не проведена!")
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
             return
         
         await query.edit_message_text(
@@ -340,7 +341,7 @@ class BotHandlers:
             reply_markup=get_confirmation_keyboard("reset_draw")
         )
     
-    async def _handle_show_stats(self, query, user_id: str, is_admin: bool):
+    async def _handle_show_stats(self, query, user_id: str, is_admin: bool, chat_id: int, context):
         """Показ статистики"""
         stats = self.db.get_stats()
         is_registered = self.db.get_participant(user_id) is not None
@@ -364,17 +365,13 @@ class BotHandlers:
                 text += f"\n👑 Администратор: @{admin_info['username']}"
         
         await query.edit_message_text(text)
-        # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ СТАТИСТИКИ
-        await self._show_main_menu(query, user_id, "Что дальше?")
-    
-    async def _handle_back_to_main(self, query, is_admin: bool, is_registered: bool):
-        """Возврат в главное меню"""
-        user_id = str(query.from_user.id)
-        await self._show_main_menu(query, user_id, "Главное меню:")
+        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+        await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
     async def _handle_confirmation(self, query, user_id: str, context, is_admin: bool, is_registered: bool):
         """Обработка подтверждения действий"""
         action = query.data.replace('confirm_', '')
+        chat_id = query.message.chat_id
         
         if action == 'draw':
             try:
@@ -388,8 +385,8 @@ class BotHandlers:
             except ValueError as e:
                 await query.edit_message_text(f"❌ Ошибка: {str(e)}")
             finally:
-                # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ ЖЕРЕБЬЕВКИ
-                await self._show_main_menu(query, user_id, "Жеребьевка завершена. Что дальше?")
+                # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+                await self._send_menu(chat_id, user_id, "Жеребьевка завершена. Что дальше?", context)
         
         elif action == 'send_results':
             await self._send_results_to_all(context)
@@ -398,8 +395,8 @@ class BotHandlers:
                 f"✅ Результаты разосланы!\n"
                 f"Отправлено сообщений: {len(participants)}"
             )
-            # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ РАССЫЛКИ
-            await self._show_main_menu(query, user_id, "Результаты отправлены. Что дальше?")
+            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+            await self._send_menu(chat_id, user_id, "Результаты отправлены. Что дальше?", context)
         
         elif action == 'reset_draw':
             success = self.db.reset_draw()
@@ -409,16 +406,16 @@ class BotHandlers:
                 )
             else:
                 await query.edit_message_text("❌ Ошибка при сбросе жеребьевки.")
-            # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ СБРОСА
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
         
         elif action == 'leave':
-            await self._handle_user_leave(query, user_id, is_admin)
+            await self._handle_user_leave(query, user_id, is_admin, chat_id, context)
         
         elif action == 'leave_admin':
-            await self._handle_admin_leave(query, user_id, context)
+            await self._handle_admin_leave(query, user_id, chat_id, context)
     
-    async def _handle_user_leave(self, query, user_id: str, is_admin: bool):
+    async def _handle_user_leave(self, query, user_id: str, is_admin: bool, chat_id: int, context):
         """Обработка выхода обычного пользователя"""
         data = self.db.load_data()
         
@@ -443,10 +440,10 @@ class BotHandlers:
                 "✅ Вы покинули Тайного Санту.\n\n"
                 "Можете вернуться в любое время!"
             )
-            # Показываем меню для незарегистрированного пользователя
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ (теперь как незарегистрированный)
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
-    async def _handle_admin_leave(self, query, user_id: str, context):
+    async def _handle_admin_leave(self, query, user_id: str, chat_id: int, context):
         """Обработка выхода администратора"""
         data = self.db.load_data()
         
@@ -478,8 +475,8 @@ class BotHandlers:
                 "✅ Вы покинули Тайного Санту и передали права администратора.\n\n"
                 "Можете вернуться в любое время!"
             )
-            # Показываем меню для незарегистрированного пользователя
-            await self._show_main_menu(query, user_id, "Что дальше?")
+            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ (теперь как незарегистрированный)
+            await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
     async def _send_results_to_all(self, context):
         """Рассылает результаты всем участникам"""
@@ -512,6 +509,7 @@ class BotHandlers:
         user_id = str(update.effective_user.id)
         is_admin = self.db.is_admin(user_id)
         is_registered = self.db.get_participant(user_id) is not None
+        chat_id = update.effective_chat.id
         
         if is_registered:
             if is_admin:
@@ -538,8 +536,8 @@ class BotHandlers:
             )
         
         await update.message.reply_text(text)
-        # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ СПРАВКИ
-        await self._show_main_menu(update, user_id, "Что дальше?")
+        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+        await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
     async def stats_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Команда статистики"""
@@ -547,6 +545,7 @@ class BotHandlers:
         is_admin = self.db.is_admin(user_id)
         is_registered = self.db.get_participant(user_id) is not None
         stats = self.db.get_stats()
+        chat_id = update.effective_chat.id
         
         text = (
             f"📊 Статистика:\n\n"
@@ -567,15 +566,17 @@ class BotHandlers:
                 text += f"\n👑 Администратор: @{admin_info['username']}"
         
         await update.message.reply_text(text)
-        # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ СТАТИСТИКИ
-        await self._show_main_menu(update, user_id, "Что дальше?")
+        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+        await self._send_menu(chat_id, user_id, "Что дальше?", context)
     
     async def cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         """Отмена текущего действия"""
         user_id = str(update.effective_user.id)
-        await update.message.reply_text("Действие отменено.")
-        # ПОКАЗЫВАЕМ МЕНЮ ПОСЛЕ ОТМЕНЫ
-        await self._show_main_menu(update, user_id, "Действие отменено. Что дальше?")
+        chat_id = update.effective_chat.id
+        
+        await update.message.reply_text("❌ Действие отменено.")
+        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
+        await self._send_menu(chat_id, user_id, "Что дальше?", context)
         return ConversationHandler.END
     
     def get_conversation_handler(self):
