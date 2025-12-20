@@ -32,16 +32,13 @@ def main():
     application.add_handler(CommandHandler("start", handlers.start))
     application.add_handler(CommandHandler("help", handlers.help_command))
     application.add_handler(CommandHandler("stats", handlers.stats_command))
+    application.add_handler(CommandHandler("cancel", handlers.cancel))
     
     # Регистрация обработчика кнопок
     application.add_handler(CallbackQueryHandler(handlers.handle_button))
     
     # Регистрация ConversationHandler для регистрации
     application.add_handler(handlers.get_conversation_handler())
-    
-    # Обработчик отмены
-    from telegram.ext import CommandHandler as CH
-    application.add_handler(CH("cancel", handlers.cancel))
     
     # Запуск бота
     logger.info("Бот запущен и готов к работе!")
