@@ -143,3 +143,26 @@ class SecretSantaDatabase:
             "created_at": data.get("created_at"),
             "last_modified": data.get("last_modified")
         }
+
+    def remove_participant(self, user_id: str) -> bool:
+    """Удаляет участника"""
+    data = self.load_data()
+    
+    if user_id not in data["participants"]:
+        return False
+    
+    # Удаляем пользователя
+    del data["participants"][user_id]
+    
+    # Если это был администратор и есть другие участники
+    if data.get("admin_id") == user_id and data["participants"]:
+        # Назначаем нового администратора (первого в списке)
+        new_admin_id = next(iter(data["participants"]))
+        data["admin_id"] = new_admin_id
+    
+    # Если участников не осталось, сбрасываем администратора
+    if not data["participants"]:
+        data["admin_id"] = None
+        data["draw_done"] = False
+    
+    return self.save_data(data)
