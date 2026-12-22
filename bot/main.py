@@ -48,6 +48,8 @@ def main():
     logger = setup_logging(Config.LOG_LEVEL)
     db = SecretSantaDatabase(Config.DATA_FILE_PATH)
     db.load_data()
+    if not db.record_event('bot_started'):
+        raise RuntimeError('Cannot write game event log')
     logger.info('Starting Secret Santa; data file: %s', Config.DATA_FILE_PATH)
     application = build_application(db)
     application.run_polling(allowed_updates=['message', 'callback_query'])

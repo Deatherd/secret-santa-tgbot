@@ -2,7 +2,25 @@ import json
 import os
 import tempfile
 from typing import Dict, List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
+
+EVENT_NAMES = {
+    'bot_started': 'Бот запущен',
+    'participant_joined': 'Участник записался в игру',
+    'wishes_updated': 'Участник обновил пожелания (текст скрыт)',
+    'participant_left': 'Участник вышел из игры',
+    'admin_added': 'Выданы права администратора',
+    'admin_removed': 'Сняты права администратора',
+    'draw_done': 'Жеребьёвка проведена (пары скрыты)',
+    'draw_reset': 'Жеребьёвка сброшена',
+    'broadcast_started': 'Начата рассылка результатов',
+    'results_delivered': 'Результаты доставлены',
+    'results_failed': 'Результаты не доставлены',
+    'result_sent': 'Участнику доставлен результат (пара скрыта)',
+    'result_failed': 'Не удалось доставить результат участнику',
+    'recovery_failed': 'Введён неверный код восстановления',
+    'recovery_locked': 'Ввод кода временно заблокирован',
+}
 
 class SecretSantaDatabase:
     """Класс для работы с данными Тайного Санты"""
@@ -26,6 +44,7 @@ class SecretSantaDatabase:
                 if 'admin_ids' not in data:
                     data['admin_ids'] = [str(data['admin_id'])] if data.get('admin_id') else []
                 data['admin_ids'] = list(dict.fromkeys(str(uid) for uid in data['admin_ids']))
+                data.setdefault('events', [])
                 return data
             except (json.JSONDecodeError, IOError) as e:
                 raise RuntimeError("Не удалось прочитать данные игры; файл сохранён без изменений") from e
@@ -34,6 +53,7 @@ class SecretSantaDatabase:
             "participants": {},
             "admin_id": None,
             "admin_ids": [],
+            "events": [],
             "draw_done": False,
             "created_at": datetime.now().isoformat(),
             "last_modified": datetime.now().isoformat()
@@ -69,6 +89,7 @@ class SecretSantaDatabase:
         if data.get("draw_done"):
             return False
         first_participant = not data['participants']
+        existed = user_id in data['participants']
         
         data["participants"][user_id] = {
             "username": username,
@@ -81,6 +102,8 @@ class SecretSantaDatabase:
         # Первый участник становится администратором
         if first_participant and not data["admin_ids"]:
             data["admin_ids"] = [user_id]
+            self._append_event(data, 'admin_added', user_id)
+        self._append_event(data, 'wishes_updated' if existed else 'participant_joined', user_id)
         
         return self.save_data(data)
     
@@ -102,12 +125,33 @@ class SecretSantaDatabase:
     def get_admin_ids(self) -> List[str]:
         return self.load_data()['admin_ids']
 
+    @staticmethod
+    def _append_event(data, kind, actor_id=None, count=None):
+        """Whitelist-only metadata: never accept wishes, pairs, codes or raw text."""
+        if kind not in EVENT_NAMES:
+            raise ValueError('Unknown event type')
+        event = {'kind': kind, 'at': datetime.now(timezone.utc).isoformat()}
+        if actor_id is not None:
+            event['actor_id'] = str(int(actor_id))
+        if count is not None:
+            event['count'] = int(count)
+        data.setdefault('events', []).append(event)
+
+    def record_event(self, kind, actor_id=None, count=None):
+        data = self.load_data()
+        self._append_event(data, kind, actor_id, count)
+        return self.save_data(data)
+
+    def get_events(self):
+        return self.load_data()['events']
+
     def add_admin(self, user_id: str) -> bool:
         """Добавляет администратора без изменения участников и жеребьёвки."""
         data = self.load_data()
         if user_id in data['admin_ids']:
             return True
         data['admin_ids'].append(user_id)
+        self._append_event(data, 'admin_added', user_id)
         return self.save_data(data)
 
     def remove_admin(self, user_id: str) -> bool:
@@ -116,6 +160,7 @@ class SecretSantaDatabase:
         if user_id not in data['admin_ids']:
             return False
         data['admin_ids'].remove(user_id)
+        self._append_event(data, 'admin_removed', user_id)
         return self.save_data(data)
     
     def is_draw_done(self) -> bool:
@@ -123,7 +168,7 @@ class SecretSantaDatabase:
         data = self.load_data()
         return data.get("draw_done", False)
     
-    def perform_draw(self) -> Dict[str, str]:
+    def perform_draw(self, actor_id=None) -> Dict[str, str]:
         """Проводит жеребьевку и возвращает распределение"""
         data = self.load_data()
         participants = data["participants"]
@@ -161,17 +206,19 @@ class SecretSantaDatabase:
             assignments[uid] = assigned_id
         
         data["draw_done"] = True
+        self._append_event(data, 'draw_done', actor_id, len(assignments))
         if not self.save_data(data):
             raise ValueError("Не удалось сохранить результаты жеребьевки")
         
         return assignments
     
-    def reset_draw(self) -> bool:
+    def reset_draw(self, actor_id=None) -> bool:
         """Сбрасывает результаты жеребьевки"""
         data = self.load_data()
         data["draw_done"] = False
         for uid in data["participants"]:
             data["participants"][uid]["assigned_to"] = None
+        self._append_event(data, 'draw_reset', actor_id)
         return self.save_data(data)
     
     def get_stats(self) -> Dict:
@@ -199,12 +246,15 @@ class SecretSantaDatabase:
         
         # Удаляем пользователя
         del data["participants"][user_id]
+        self._append_event(data, 'participant_left', user_id)
         
         # Если это был администратор и есть другие участники
         if user_id in data['admin_ids']:
             data['admin_ids'].remove(user_id)
+            self._append_event(data, 'admin_removed', user_id)
             if not data['admin_ids'] and data['participants']:
                 data['admin_ids'].append(next(iter(data['participants'])))
+                self._append_event(data, 'admin_added', data['admin_ids'][0])
         
         # Если участников не осталось, сбрасываем администратора
         if not data["participants"]:

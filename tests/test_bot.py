@@ -353,6 +353,75 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
                                 'entities': [{'type': 'bot_command', 'offset': 0, 'length': len(command) + 1}]}}, app.bot)
                 self.assertEqual(bool(command_handlers[command].filters.check_update(update)), chat_type == 'private')
 
+    async def test_player_help_and_stats_hide_admin_details(self):
+        self.db.add_admin('2')
+        self.update.callback_query = None
+        await self.handlers.help_command(self.update, self.context)
+        player_help = self.update.message.reply_text.call_args.kwargs['text']
+        self.assertNotIn('/readmin', player_help)
+        self.assertNotIn('/deadmin', player_help)
+        await self.handlers.stats_command(self.update, self.context)
+        self.assertNotIn('Администраторов:', self.update.message.reply_text.call_args.kwargs['text'])
+        self.db.add_admin('1')
+        await self.handlers.help_command(self.update, self.context)
+        self.assertIn('/readmin', self.update.message.reply_text.call_args.kwargs['text'])
+        await self.handlers.stats_command(self.update, self.context)
+        self.assertIn('Администраторов: 2', self.update.message.reply_text.call_args.kwargs['text'])
+
+    async def test_logs_are_admin_only_and_stale_pages_are_denied(self):
+        from bot.keyboards import get_main_keyboard
+        for role in (False, True):
+            keyboard = get_main_keyboard(role, True)
+            callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
+            self.assertEqual('show_logs' in callbacks, role)
+        self.db.add_admin('2')
+        for action in ('show_logs', 'logs_page_1'):
+            self.query.data = action
+            with patch.object(self.db, 'get_events', side_effect=AssertionError('Player must not read logs')):
+                await self.handlers.handle_button(self.update, self.context)
+            self.assertIn('только администраторам', self.query.edit_message_text.call_args.kwargs['text'])
+        self.db.add_admin('1')
+        for _ in range(12):
+            self.db.record_event('bot_started')
+        self.query.data = 'show_logs'
+        await self.handlers.handle_button(self.update, self.context)
+        self.assertIn('Страница 1 из 2', self.query.edit_message_text.call_args.kwargs['text'])
+        self.query.data = 'logs_page_1'
+        await self.handlers.handle_button(self.update, self.context)
+        self.assertIn('Страница 2 из 2', self.query.edit_message_text.call_args.kwargs['text'])
+        self.db.remove_admin('1')
+        await self.handlers.handle_button(self.update, self.context)
+        self.assertIn('только администраторам', self.query.edit_message_text.call_args.kwargs['text'])
+
+    async def test_event_journal_never_contains_wishes_pairs_or_recovery_code(self):
+        self.db.add_participant('1', 'user', 'Name', 'PRIVATE_WISH_ONE')
+        self.db.add_participant('2', 'other', 'Other', 'PRIVATE_WISH_TWO')
+        self.db.add_participant('2', 'other', 'Other', 'PRIVATE_WISH_CHANGED')
+        self.db.perform_draw(actor_id='1')
+        await self.handlers._send_results_to_all(self.context)
+        self.update.callback_query = None
+        self.user.id = 3
+        with patch.object(Config, 'READMIN_CODE', 'PRIVATE_RECOVERY_CODE'):
+            await self.handlers.readmin(self.update, self.context)
+            self.update.message.text = 'PRIVATE_WRONG_CODE'
+            await self.handlers.handle_wishes(self.update, self.context)
+        events = self.db.get_events()
+        encoded = json.dumps(events)
+        for secret in ('PRIVATE_WISH', 'PRIVATE_RECOVERY', 'PRIVATE_WRONG', 'assigned_to'):
+            self.assertNotIn(secret, encoded)
+        for event in events:
+            self.assertLessEqual(set(event), {'kind', 'at', 'actor_id', 'count'})
+        kinds = {event['kind'] for event in events}
+        self.assertTrue({'participant_joined', 'wishes_updated', 'draw_done', 'result_sent', 'recovery_failed'} <= kinds)
+        self.user.id = 1
+        self.update.callback_query = self.query
+        pages = (len(events) + 7) // 8
+        for page in range(pages):
+            await self.handlers._logs(self.update, page)
+            rendered = self.query.edit_message_text.call_args.kwargs['text']
+            self.assertNotIn('PRIVATE_', rendered)
+            self.assertNotIn('assigned_to', rendered)
+
 
 if __name__ == '__main__':
     unittest.main()

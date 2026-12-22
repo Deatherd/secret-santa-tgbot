@@ -9,6 +9,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from .config import Config
+from .database import EVENT_NAMES
 from .keyboards import (
     get_back_keyboard, get_main_keyboard, get_confirmation_keyboard,
     get_leave_confirmation_keyboard, get_participants_keyboard,
@@ -107,6 +108,10 @@ class BotHandlers:
             await self.stats_command(update, context)
         elif action == 'show_help':
             await self.help_command(update, context)
+        elif action == 'show_logs' or action.startswith('logs_page_'):
+            raw_page = action.removeprefix('logs_page_')
+            page = int(raw_page) if raw_page.isascii() and raw_page.isdecimal() and len(raw_page) < 8 else 0
+            await self._logs(update, page)
         elif action in {'do_draw', 'send_results', 'reset_draw', 'leave_santa', 'deadmin'}:
             await self._request_action(update, context, action)
         elif action.startswith('confirm_'):
@@ -203,7 +208,9 @@ class BotHandlers:
         uid = str(update.effective_user.id)
         stats = self.db.get_stats()
         phase = 'Проведена ✅' if stats['draw_done'] else 'Ещё впереди ⏳'
-        text = f'📊 <b>Статистика игры</b>\n\n👥 Участников: {stats["total_participants"]}\n👑 Администраторов: {len(stats["admin_ids"])}\n🎲 Жеребьёвка: {phase}'
+        text = f'📊 <b>Статистика игры</b>\n\n👥 Участников: {stats["total_participants"]}\n🎲 Жеребьёвка: {phase}'
+        if self.db.is_admin(uid):
+            text += f'\n👑 Администраторов: {len(stats["admin_ids"])}'
         if stats['draw_done'] and self.db.get_participant(uid):
             text += '\n\n' + self._recipient_text(uid)
         await self._screen(update, text)
@@ -220,7 +227,33 @@ class BotHandlers:
             '<b>Команды</b>\n/start — главное меню\n/help — эта справка\n/stats — статистика\n/cancel — отменить ввод\n\n'
             'Администраторов может быть несколько. Они проводят и сбрасывают жеребьёвку, рассылают результаты.'
         )
+        if self.db.is_admin(str(update.effective_user.id)):
+            text += '\n\n<b>Администратору</b>\n/readmin — получить права по коду\n/deadmin — снять с себя права\n📜 Логи — события игры без пожеланий и пар.'
         await self._screen(update, text)
+
+    async def _logs(self, update, page=0):
+        # Check permissions on every page, including old buttons after /deadmin.
+        if not self.db.is_admin(str(update.effective_user.id)):
+            await self._screen(update, '🔒 Логи доступны только администраторам.')
+            return
+        events = self.db.get_events()
+        page_size = 8
+        pages = max(1, (len(events) + page_size - 1) // page_size)
+        page = max(0, min(page, pages - 1))
+        text = f'📜 <b>Логи игры</b>\nСобытий: {len(events)} · время UTC\nПожелания, коды и пары не записываются.\n\n'
+        for event in list(reversed(events))[page * page_size:(page + 1) * page_size]:
+            stamp = escape(event['at'][:19].replace('T', ' '))
+            label = EVENT_NAMES.get(event['kind'], 'Событие игры')
+            text += f'<b>{stamp}</b>\n{label}'
+            if 'actor_id' in event:
+                text += f' · ID <code>{escape(event["actor_id"])}</code>'
+            if 'count' in event:
+                text += f' · количество: {event["count"]}'
+            text += '\n\n'
+        if not events:
+            text += 'События появятся после обновления. Старые действия не восстанавливаются.\n'
+        text += f'Страница {page + 1} из {pages}'
+        await self._screen(update, text, get_participants_keyboard(page, pages, prefix='logs_page_'))
 
     async def _request_action(self, update, context, action):
         uid = str(update.effective_user.id)
@@ -278,7 +311,7 @@ class BotHandlers:
                 await self._screen(update, 'Не удалось выйти из игры. Возможно, вы уже вышли.')
         elif action == 'draw':
             try:
-                assignments = self.db.perform_draw()
+                assignments = self.db.perform_draw(actor_id=uid)
             except ValueError as exc:
                 await self._screen(update, f'🎲 {escape(str(exc))}')
                 return
@@ -288,10 +321,13 @@ class BotHandlers:
                 await self._screen(update, '⏳ Сначала проведите жеребьёвку.')
                 return
             await self._screen(update, '📤 Отправляю результаты участникам…')
+            self.db.record_event('broadcast_started', uid)
             sent, failed = await self._send_results_to_all(context)
+            self.db.record_event('results_delivered', uid, sent)
+            self.db.record_event('results_failed', uid, failed)
             await self._screen(update, f'📬 <b>Рассылка завершена</b>\n\n✅ Доставлено: {sent}\n⚠️ Не доставлено: {failed}\n\nЕсли сообщение не дошло, участник может открыть «Кому я дарю?» в меню.')
         elif action == 'reset_draw':
-            if self.db.reset_draw():
+            if self.db.reset_draw(actor_id=uid):
                 await self._show_menu(update, context, '🔄 Жеребьёвка сброшена. Участники и пожелания сохранены.')
             else:
                 await self._screen(update, 'Не удалось сохранить сброс жеребьёвки. Попробуйте ещё раз.')
@@ -337,6 +373,7 @@ class BotHandlers:
         except TelegramError:
             pass
         if not Config.READMIN_CODE or not compare_digest(update.message.text.strip().encode(), Config.READMIN_CODE.encode()):
+            self.db.record_event('recovery_failed', str(update.effective_user.id))
             started = context.user_data.get('admin_code_window', 0)
             attempts = context.user_data.get('admin_code_attempts', 0) if now - started < self.CODE_COOLDOWN else 0
             if not attempts:
@@ -344,6 +381,7 @@ class BotHandlers:
             attempts += 1
             context.user_data['admin_code_attempts'] = attempts
             if attempts >= self.CODE_ATTEMPTS:
+                self.db.record_event('recovery_locked', str(update.effective_user.id))
                 context.user_data['admin_code_locked_until'] = now + self.CODE_COOLDOWN
                 self._clear_input(context)
                 await self._screen(update, '🔒 Пять неверных попыток. Ввод заблокирован на 5 минут.')
@@ -369,8 +407,10 @@ class BotHandlers:
                     await asyncio.sleep(delay + 0.1)
                     await context.bot.send_message(**kwargs)
                 sent += 1
+                self.db.record_event('result_sent', uid)
             except Exception as exc:
                 failed += 1
+                self.db.record_event('result_failed', uid)
                 logger.warning('Result delivery failed for %s: %s', uid, type(exc).__name__)
             await asyncio.sleep(0.05)
         return sent, failed
