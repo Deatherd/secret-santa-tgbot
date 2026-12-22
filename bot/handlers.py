@@ -1,594 +1,377 @@
-#!/usr/bin/env python3
-"""Обработчики команд бота Тайного Санты"""
-
+"""Личные сообщения, меню и управление одной игрой Тайного Санты."""
+import asyncio
 import logging
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    CommandHandler,
-    CallbackQueryHandler,
-    ConversationHandler,
-    MessageHandler,
-    filters,
-    ContextTypes
-)
-from typing import Optional
+import time
+from hmac import compare_digest
+from html import escape
 
-from .database import SecretSantaDatabase
-from .keyboards import get_main_keyboard, get_confirmation_keyboard, get_leave_confirmation_keyboard
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, RetryAfter, TelegramError
+
 from .config import Config
+from .keyboards import (
+    get_back_keyboard, get_main_keyboard, get_confirmation_keyboard,
+    get_leave_confirmation_keyboard, get_participants_keyboard,
+)
+from .utils import validate_wishes
 
 logger = logging.getLogger(__name__)
 
-# Состояния для ConversationHandler
-GET_WISHES = 1
+
+def person(uid, info):
+    name = escape(info.get('first_name') or 'Участник')
+    username = info.get('username')
+    if username and username != info.get('first_name'):
+        return f'{name} · @{escape(username)}'
+    return f'<a href="tg://user?id={int(uid)}">{name}</a>'
+
 
 class BotHandlers:
-    """Класс обработчиков бота"""
-    
-    def __init__(self, db: SecretSantaDatabase):
+    CODE_TIMEOUT = 120
+    CODE_ATTEMPTS = 5
+    CODE_COOLDOWN = 300
+    PAGE_SIZE = 10
+
+    def __init__(self, db):
         self.db = db
-    
-    async def _send_menu(self, chat_id, user_id: str, text: str = "Главное меню:", context: ContextTypes.DEFAULT_TYPE = None):
-        """Отправляет меню новым сообщением"""
-        is_admin = self.db.is_admin(user_id)
-        is_registered = self.db.get_participant(user_id) is not None
-        reply_markup = get_main_keyboard(is_admin, is_registered)
-        
-        if context and context.bot:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_markup=reply_markup
-            )
-    
-    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-        """Обработчик команды /start"""
-        user = update.effective_user
-        user_id = str(user.id)
-        
-        is_admin = self.db.is_admin(user_id)
-        is_registered = self.db.get_participant(user_id) is not None
-        
-        if is_registered:
-            participant = self.db.get_participant(user_id)
-            welcome_text = (
-                f"С возвращением, {user.first_name}! 🎅\n\n"
-                f"Вы уже участвуете в Тайном Санте!\n"
-                f"Ваши пожелания: {participant['wishes']}"
-            )
+
+    @staticmethod
+    def _clear_input(context):
+        context.user_data.pop('awaiting_wishes', None)
+        context.user_data.pop('awaiting_admin_code', None)
+
+    async def _screen(self, update, text, keyboard=None):
+        markup = keyboard if keyboard is not None else get_back_keyboard()
+        kwargs = dict(text=text, reply_markup=markup, parse_mode='HTML')
+        if update.callback_query:
+            try:
+                await update.callback_query.edit_message_text(**kwargs)
+            except BadRequest as exc:
+                if 'message is not modified' not in str(exc).lower():
+                    raise
         else:
-            welcome_text = (
-                f"Привет, {user.first_name}! 🎅\n\n"
-                "Добро пожаловать в бота для организации Тайного Санты!"
-            )
-        
-        await update.message.reply_text(welcome_text)
-        # Отправляем меню новым сообщением
-        await self._send_menu(update.effective_chat.id, user_id, "Что вы хотите сделать?", context)
-        return ConversationHandler.END
-    
-    async def handle_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Обработчик нажатий на кнопки"""
-        query = update.callback_query
-        await query.answer()  # Убираем "часики" у кнопки
-        
-        user_id = str(query.from_user.id)
-        is_admin = self.db.is_admin(user_id)
-        is_registered = self.db.get_participant(user_id) is not None
-        chat_id = query.message.chat_id
-        
-        if query.data == 'register':
-            await self._handle_register(query, user_id, chat_id, context)
-        elif query.data == 'change_wishes':
-            await self._handle_change_wishes(query, user_id, chat_id, context)
-        elif query.data == 'leave_santa':
-            await self._handle_leave_santa(query, user_id, is_admin, chat_id, context)
-        elif query.data == 'list_participants':
-            await self._handle_list_participants(query, user_id, chat_id, context)
-        elif query.data == 'do_draw':
-            await self._handle_do_draw(query, user_id, is_admin, chat_id, context)
-        elif query.data == 'send_results':
-            await self._handle_send_results(query, user_id, is_admin, chat_id, context)
-        elif query.data == 'reset_draw':
-            await self._handle_reset_draw(query, user_id, is_admin, chat_id, context)
-        elif query.data == 'show_stats':
-            await self._handle_show_stats(query, user_id, is_admin, chat_id, context)
-        elif query.data.startswith('confirm_'):
-            await self._handle_confirmation(query, user_id, context, is_admin, is_registered)
-        elif query.data == 'cancel_action':
-            await query.edit_message_text("❌ Действие отменено.")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-        elif query.data == 'cancel_leave':
-            await query.edit_message_text("✅ Хорошо, вы остаетесь в игре!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def _handle_register(self, query, user_id: str, chat_id: int, context):
-        """Обработка регистрации нового участника"""
-        if self.db.is_draw_done():
-            await query.edit_message_text(
-                "❌ Жеребьевка уже проведена! Новые участники не могут присоединиться.\n\n"
-                "Если нужно начать заново, администратор может нажать 'Сбросить жеребьевку'"
-            )
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        await query.edit_message_text(
-            "🎅 Отлично! Теперь отправьте мне свои пожелания для подарка "
-            "(что бы вы хотели получить)."
-        )
-    
-    async def _handle_change_wishes(self, query, user_id: str, chat_id: int, context):
-        """Обработка нажатия 'Поменять пожелания'"""
-        if self.db.is_draw_done():
-            await query.edit_message_text(
-                "❌ Жеребьевка уже проведена! Изменить пожелания нельзя."
-            )
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        participant = self.db.get_participant(user_id)
-        if participant:
-            await query.edit_message_text(
-                f"✏️ Ваши текущие пожелания: {participant['wishes']}\n\n"
-                "Пожалуйста, отправьте мне свои новые пожелания для подарка."
-            )
-    
-    async def _handle_leave_santa(self, query, user_id: str, is_admin: bool, chat_id: int, context):
-        """Обработка нажатия 'Покинуть Тайного Санту'"""
-        if self.db.is_draw_done():
-            await query.edit_message_text(
-                "❌ Жеребьевка уже проведена! Покинуть игру нельзя."
-            )
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        participant = self.db.get_participant(user_id)
-        if not participant:
-            await query.edit_message_text("❌ Вы не участвуете в Тайном Санте.")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        if is_admin:
-            # Проверяем, может ли администратор выйти
-            data = self.db.load_data()
-            participants = data["participants"]
-            if len(participants) > 1:
-                # Есть другие участники - можно выйти
-                keyboard = [
-                    [
-                        InlineKeyboardButton("✅ Да, выйти и передать права", callback_data='confirm_leave_admin'),
-                        InlineKeyboardButton("❌ Нет, остаться", callback_data='cancel_leave')
-                    ]
-                ]
-                reply_markup = InlineKeyboardMarkup(keyboard)
-                
-                await query.edit_message_text(
-                    "⚠️ Вы администратор! Если вы выйдете, права администратора перейдут другому участнику.\n\n"
-                    "Вы уверены, что хотите покинуть игру?",
-                    reply_markup=reply_markup
-                )
-            else:
-                # Администратор единственный участник
-                await query.edit_message_text(
-                    "❌ Вы единственный участник! Если вы выйдете, игра удалится.\n\n"
-                    "Хотите сбросить игру и начать заново?"
-                )
-                await self._send_menu(chat_id, user_id, "Что дальше?", context)
-        else:
-            # Обычный участник
-            await query.edit_message_text(
-                "⚠️ Вы уверены, что хотите покинуть Тайного Санту?\n\n"
-                "Вы больше не сможете получить подарок, и кому-то может не достаться подарок от вас.",
-                reply_markup=get_leave_confirmation_keyboard()
-            )
-    
-    async def handle_wishes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-        """Обработчик получения пожеланий"""
-        user = update.effective_user
-        wishes = update.message.text
-        user_id = str(user.id)
-        chat_id = update.effective_chat.id
-        
-        if self.db.is_draw_done():
-            await update.message.reply_text(
-                "❌ Жеребьевка уже проведена! Изменить пожелания нельзя."
-            )
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return ConversationHandler.END
-        
-        # Проверяем минимальную длину пожеланий
-        if len(wishes.strip()) < 3:
-            await update.message.reply_text(
-                "❌ Пожелания слишком короткие. Напишите хотя бы 3 символа.\n"
-                "Пожалуйста, отправьте ваши пожелания еще раз:"
-            )
-            return GET_WISHES
-        
-        # Проверяем, регистрируется ли пользователь впервые
-        existing_participant = self.db.get_participant(user_id)
-        
-        success = self.db.add_participant(
-            user_id=user_id,
-            username=user.username,
-            first_name=user.first_name,
-            wishes=wishes
-        )
-        
-        if success:
-            if existing_participant:
-                # Пользователь обновляет пожелания
-                message_text = (
-                    f"✅ Ваши пожелания обновлены!\n\n"
-                    f"Новые пожелания: {wishes}"
-                )
-            else:
-                # Новый пользователь
-                message_text = (
-                    f"✅ Отлично! Вы зарегистрированы как участник Тайного Санты!\n\n"
-                    f"Ваши пожелания сохранены: {wishes}\n\n"
-                    f"Когда все запишутся, администратор проведет жеребьевку."
-                )
-                # Уведомляем администратора о новом участнике
-                admin_id = self.db.load_data().get("admin_id")
-                if admin_id and admin_id != user_id:
-                    await self._notify_admin(admin_id, user, context)
-            
-            await update.message.reply_text(message_text)
-        else:
-            await update.message.reply_text(
-                "❌ Произошла ошибка при сохранении данных. Попробуйте еще раз."
-            )
-        
-        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-        await self._send_menu(chat_id, user_id, "Что дальше?", context)
-        return ConversationHandler.END
-    
-    async def _notify_admin(self, admin_id: str, new_user, context):
-        """Уведомляет администратора о новом участнике"""
-        try:
-            data = self.db.load_data()
-            participants = data["participants"]
-            
-            await context.bot.send_message(
-                chat_id=int(admin_id),
-                text=f"🎄 Новый участник!\n"
-                     f"@{new_user.username or new_user.first_name} ({new_user.first_name}) "
-                     f"присоединился к Тайному Санте!\n"
-                     f"Всего участников: {len(participants)}"
-            )
-        except Exception as e:
-            logger.error(f"Не удалось уведомить администратора: {e}")
-    
-    async def _handle_list_participants(self, query, user_id: str, chat_id: int, context):
-        """Обработка запроса списка участников"""
-        participants = self.db.get_all_participants()
-        
-        if not participants:
-            await query.edit_message_text("📭 Пока нет участников.")
-        else:
-            text = "🎄 Список участников:\n\n"
-            for uid, info in participants.items():
-                status = "✅" if info.get("assigned_to") else "⏳"
-                text += f"{status} @{info['username']} ({info['first_name']})\n"
-            
-            text += f"\nВсего участников: {len(participants)}"
-            await query.edit_message_text(text)
-        
-        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-        await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def _handle_do_draw(self, query, user_id: str, is_admin: bool, chat_id: int, context):
-        """Обработка жеребьевки"""
-        if not is_admin:
-            await query.edit_message_text("❌ Только администратор может проводить жеребьевку!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        participants = self.db.get_all_participants()
-        if len(participants) < 2:
-            await query.edit_message_text("❌ Нужно как минимум 2 участника для жеребьевки!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        if self.db.is_draw_done():
-            await query.edit_message_text("❌ Жеребьевка уже проведена!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        # Запрашиваем подтверждение
-        await query.edit_message_text(
-            f"Вы уверены, что хотите провести жеребьевку?\n\n"
-            f"Участников: {len(participants)}\n"
-            f"После жеребьевки новые участники не смогут присоединиться.",
-            reply_markup=get_confirmation_keyboard("draw")
-        )
-    
-    async def _handle_send_results(self, query, user_id: str, is_admin: bool, chat_id: int, context):
-        """Обработка рассылки результатов"""
-        if not is_admin:
-            await query.edit_message_text("❌ Только администратор может рассылать результаты!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        if not self.db.is_draw_done():
-            await query.edit_message_text("❌ Сначала нужно провести жеребьевку!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        # Запрашиваем подтверждение
-        participants = self.db.get_all_participants()
-        await query.edit_message_text(
-            f"Вы уверены, что хотите разослать результаты всем участникам?\n\n"
-            f"Будет отправлено {len(participants)} сообщений.",
-            reply_markup=get_confirmation_keyboard("send_results")
-        )
-    
-    async def _handle_reset_draw(self, query, user_id: str, is_admin: bool, chat_id: int, context):
-        """Обработка сброса жеребьевки"""
-        if not is_admin:
-            await query.edit_message_text("❌ Только администратор может сбросить жеребьевку!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        if not self.db.is_draw_done():
-            await query.edit_message_text("❌ Жеребьевка еще не проведена!")
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-            return
-        
-        await query.edit_message_text(
-            "⚠️ Вы уверены, что хотите сбросить результаты жеребьевки?\n\n"
-            "Все текущие назначения будут удалены, и можно будет провести жеребьевку заново.",
-            reply_markup=get_confirmation_keyboard("reset_draw")
-        )
-    
-    async def _handle_show_stats(self, query, user_id: str, is_admin: bool, chat_id: int, context):
-        """Показ статистики"""
-        stats = self.db.get_stats()
-        is_registered = self.db.get_participant(user_id) is not None
-        
+            await update.message.reply_text(**kwargs)
+
+    def _menu_text(self, user):
+        uid = str(user.id)
+        data = self.db.load_data()
+        participant = data['participants'].get(uid)
+        phase = '🎁 Жеребьёвка проведена' if data['draw_done'] else '📝 Запись участников открыта'
+        role = '👑 Администратор' if uid in data['admin_ids'] else '🎅 Участник' if participant else '✨ Гость'
         text = (
-            f"📊 Статистика:\n\n"
-            f"Участников: {stats['total_participants']}\n"
-            f"Жеребьевка проведена: {'✅' if stats['draw_done'] else '❌'}\n"
+            f'🎄 <b>Тайный Санта</b>\n\nПривет, {escape(user.first_name)}!\n'
+            f'{phase}\n👥 Участников: {len(data["participants"])}\n{role}\n\n'
         )
-        
-        if is_registered:
-            participant = self.db.get_participant(user_id)
-            if participant.get('assigned_to'):
-                assigned_to = self.db.get_participant(participant['assigned_to'])
-                if assigned_to:
-                    text += f"\n🎁 Вы дарите подарок: @{assigned_to['username']}\n"
-        
-        if is_admin and stats['admin_id']:
-            admin_info = self.db.get_participant(stats['admin_id'])
-            if admin_info:
-                text += f"\n👑 Администратор: @{admin_info['username']}"
-        
-        await query.edit_message_text(text)
-        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-        await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def _handle_confirmation(self, query, user_id: str, context, is_admin: bool, is_registered: bool):
-        """Обработка подтверждения действий"""
-        action = query.data.replace('confirm_', '')
-        chat_id = query.message.chat_id
-        
-        if action == 'draw':
+        if participant:
+            text += f'<b>Ваши пожелания</b>\n{escape(participant["wishes"])}\n\n'
+        else:
+            text += 'Запишитесь, расскажите о пожеланиях — и ждите праздничного сюрприза.\n\n'
+        return text + 'Выберите действие ↓'
+
+    async def _show_menu(self, update, context, notice=None):
+        self._clear_input(context)
+        uid = str(update.effective_user.id)
+        text = self._menu_text(update.effective_user)
+        if notice:
+            text = notice + '\n\n' + text
+        await self._screen(update, text, get_main_keyboard(self.db.is_admin(uid), self.db.get_participant(uid) is not None))
+
+    async def start(self, update, context):
+        await self._show_menu(update, context)
+
+    async def cancel(self, update, context):
+        await self._show_menu(update, context, '↩️ Действие отменено.')
+
+    async def handle_button(self, update, context):
+        query = update.callback_query
+        if update.effective_chat is None or update.effective_chat.type != 'private':
+            await query.answer('Откройте личный чат с ботом', show_alert=True)
+            return
+        await query.answer()
+        self._clear_input(context)
+        action = query.data or ''
+        uid = str(update.effective_user.id)
+        if action in {'back_main', 'cancel_action', 'cancel_leave'}:
+            await self._show_menu(update, context)
+        elif action in {'register', 'change_wishes'}:
+            await self._request_wishes(update, context, action)
+        elif action == 'list_participants' or action.startswith('participants_page_'):
+            raw_page = action.removeprefix('participants_page_')
+            page = int(raw_page) if raw_page.isascii() and raw_page.isdecimal() and len(raw_page) < 8 else 0
+            await self._participants(update, page)
+        elif action == 'my_profile':
+            await self._profile(update)
+        elif action == 'my_recipient':
+            await self._screen(update, self._recipient_text(uid))
+        elif action == 'show_stats':
+            await self.stats_command(update, context)
+        elif action == 'show_help':
+            await self.help_command(update, context)
+        elif action in {'do_draw', 'send_results', 'reset_draw', 'leave_santa', 'deadmin'}:
+            await self._request_action(update, context, action)
+        elif action.startswith('confirm_'):
+            await self._confirm(update, context, action.removeprefix('confirm_'))
+        else:
+            await self._show_menu(update, context, 'Эта кнопка устарела. Вот актуальное меню.')
+
+    async def _request_wishes(self, update, context, action):
+        uid = str(update.effective_user.id)
+        if self.db.is_draw_done():
+            await self._screen(update, '🎁 <b>Жеребьёвка уже проведена</b>\n\nМенять пожелания и присоединяться пока нельзя.')
+            return
+        participant = self.db.get_participant(uid)
+        text = '🎁 <b>Пожелания для подарка</b>\n\n'
+        if participant:
+            text += f'Сейчас записано:\n{escape(participant["wishes"])}\n\n'
+        elif action == 'change_wishes':
+            await self._screen(update, 'Сначала запишитесь в игру через главное меню.')
+            return
+        text += 'Что вас порадует? Расскажите об интересах, любимых вещах или идеях подарка.\n\nОтправьте 3–1000 символов. «Назад» или /cancel отменят ввод.'
+        context.user_data['awaiting_wishes'] = True
+        await self._screen(update, text)
+
+    async def handle_wishes(self, update, context):
+        if context.user_data.get('awaiting_admin_code') is not None:
+            await self._check_admin_code(update, context)
+            return
+        if not context.user_data.get('awaiting_wishes'):
+            await self._show_menu(update, context, 'Выберите действие в меню, чтобы продолжить.')
+            return
+        if self.db.is_draw_done():
+            self._clear_input(context)
+            await self._screen(update, '🎁 Жеребьёвка уже проведена. Изменить пожелания нельзя.')
+            return
+        wishes = update.message.text.strip()
+        valid, error = validate_wishes(wishes)
+        if not valid:
+            await self._screen(update, f'✏️ {escape(error)}.\n\nПопробуйте ещё раз или нажмите «Назад».')
+            return
+        user = update.effective_user
+        uid = str(user.id)
+        existed = self.db.get_participant(uid) is not None
+        if not self.db.add_participant(uid, user.username, user.first_name, wishes):
+            await self._screen(update, 'Не удалось сохранить пожелания. Попробуйте ещё раз.')
+            return
+        self._clear_input(context)
+        await self._show_menu(update, context, '✅ Пожелания обновлены!' if existed else '🎉 Вы в игре! Пожелания сохранены.')
+        if not existed:
+            for admin in self.db.get_admin_ids():
+                if admin == uid:
+                    continue
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(admin),
+                        text=f'🎄 <b>Новый участник!</b>\n{person(uid, self.db.get_participant(uid))}\n👥 Всего участников: {len(self.db.get_all_participants())}',
+                        parse_mode='HTML', reply_markup=get_back_keyboard(label='🏠 Главное меню'),
+                    )
+                except TelegramError as exc:
+                    logger.warning('Admin notification failed: %s', type(exc).__name__)
+
+    async def _participants(self, update, page):
+        items = list(self.db.get_all_participants().items())
+        pages = max(1, (len(items) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        page = max(0, min(page, pages - 1))
+        text = f'🎄 <b>Список участников</b>\n👥 Всего: {len(items)}\n\n'
+        for index, (uid, info) in enumerate(items[page * self.PAGE_SIZE:(page + 1) * self.PAGE_SIZE], page * self.PAGE_SIZE + 1):
+            text += f'{index}. {person(uid, info)}\n'
+        if not items:
+            text += 'Пока никого нет. Станьте первым участником!\n'
+        if pages > 1:
+            text += f'\nСтраница {page + 1} из {pages}'
+        await self._screen(update, text, get_participants_keyboard(page, pages))
+
+    async def _profile(self, update):
+        uid = str(update.effective_user.id)
+        participant = self.db.get_participant(uid)
+        if not participant:
+            await self._screen(update, '🎅 Вы пока не участвуете. Запишитесь через главное меню.')
+            return
+        await self._screen(update, f'🎅 <b>Моё участие</b>\n\n{person(uid, participant)}\n\n<b>Ваши пожелания</b>\n{escape(participant["wishes"])}')
+
+    def _recipient_text(self, uid):
+        data = self.db.load_data()
+        participant = data['participants'].get(uid)
+        recipient = data['participants'].get(participant.get('assigned_to')) if participant else None
+        if not participant:
+            return '🎁 Чтобы получить пару, сначала запишитесь в игру.'
+        if not data['draw_done'] or not recipient:
+            return '⏳ <b>Пока это секрет</b>\n\nАдминистратор ещё не провёл жеребьёвку. Возвращайтесь позже!'
+        return f'🎁 <b>Вы дарите подарок</b>\n\n{person(participant["assigned_to"], recipient)}\n\n<b>Пожелания</b>\n{escape(recipient["wishes"])}\n\nПусть подарок станет приятным сюрпризом! 🎄'
+
+    async def stats_command(self, update, context):
+        self._clear_input(context)
+        uid = str(update.effective_user.id)
+        stats = self.db.get_stats()
+        phase = 'Проведена ✅' if stats['draw_done'] else 'Ещё впереди ⏳'
+        text = f'📊 <b>Статистика игры</b>\n\n👥 Участников: {stats["total_participants"]}\n👑 Администраторов: {len(stats["admin_ids"])}\n🎲 Жеребьёвка: {phase}'
+        if stats['draw_done'] and self.db.get_participant(uid):
+            text += '\n\n' + self._recipient_text(uid)
+        await self._screen(update, text)
+
+    async def help_command(self, update, context):
+        self._clear_input(context)
+        text = (
+            '❔ <b>Как работает Тайный Санта</b>\n\n'
+            '1. Нажмите «Участвовать в Тайном Санте».\n'
+            '2. Расскажите, какой подарок вас порадует.\n'
+            '3. Дождитесь жеребьёвки — у каждого будет свой получатель.\n'
+            '4. Посмотрите пару в «Кому я дарю?» и приготовьте сюрприз!\n\n'
+            'До жеребьёвки можно менять пожелания и выходить из игры. После — состав фиксируется.\n\n'
+            '<b>Команды</b>\n/start — главное меню\n/help — эта справка\n/stats — статистика\n/cancel — отменить ввод\n'
+            '/readmin — получить права администратора по коду\n/deadmin — снять с себя права администратора\n\n'
+            'Администраторов может быть несколько. Они проводят и сбрасывают жеребьёвку, рассылают результаты.'
+        )
+        await self._screen(update, text)
+
+    async def _request_action(self, update, context, action):
+        uid = str(update.effective_user.id)
+        if action == 'leave_santa':
+            if self.db.is_draw_done():
+                await self._screen(update, '🎁 Жеребьёвка проведена. Сейчас выйти нельзя, чтобы никто не остался без подарка.')
+                return
+            if not self.db.get_participant(uid):
+                await self._screen(update, 'Вы пока не участвуете в игре.')
+                return
+            text = '🚪 <b>Покинуть Тайного Санту?</b>\n\nВаши пожелания будут удалены. До жеребьёвки можно записаться снова.'
+            if self.db.is_admin(uid):
+                text += '\n\nВы также снимете с себя права администратора. Остальные администраторы сохранят права; если их нет, права перейдут другому участнику.'
+            await self._screen(update, text, get_leave_confirmation_keyboard())
+            return
+        if not self.db.is_admin(uid):
+            await self._screen(update, '🔒 Это действие доступно только администраторам.')
+            return
+        data = self.db.load_data()
+        if action == 'do_draw':
+            if data['draw_done']:
+                await self._screen(update, '🎲 Жеребьёвка уже проведена. Результаты сохранены.')
+                return
+            if len(data['participants']) < 2:
+                await self._screen(update, '🎲 Для жеребьёвки нужно хотя бы два участника.')
+                return
+            text = f'🎲 <b>Провести жеребьёвку?</b>\n\nУчастников: {len(data["participants"])}. После жеребьёвки менять состав и пожелания нельзя.'
+            target = 'draw'
+        elif action in {'send_results', 'reset_draw'}:
+            if not data['draw_done']:
+                await self._screen(update, '⏳ Сначала проведите жеребьёвку.')
+                return
+            text = (f'📤 <b>Разослать результаты?</b>\n\nКаждый из {len(data["participants"])} участников получит свою пару и пожелания. Повторная рассылка отправит те же результаты.'
+                    if action == 'send_results' else '🔄 <b>Сбросить жеребьёвку?</b>\n\nТекущие пары будут удалены. Участники и пожелания сохранятся. Если результаты уже отправлены, предупредите участников о сбросе.')
+            target = action
+        else:
+            text = '👑 <b>Снять с себя права администратора?</b>\n\nВаше участие, пожелания и пара сохранятся. Права остальных администраторов останутся.'
+            if len(data['admin_ids']) == 1:
+                text += '\n\nВы последний администратор. Для дальнейшего управления нужно будет получить права через /readmin.'
+            target = 'deadmin'
+        await self._screen(update, text, get_confirmation_keyboard(target))
+
+    async def _confirm(self, update, context, action):
+        uid = str(update.effective_user.id)
+        if action in {'draw', 'send_results', 'reset_draw', 'deadmin', 'leave_admin'} and not self.db.is_admin(uid):
+            await self._screen(update, '🔒 Это действие доступно только администраторам.')
+            return
+        if action in {'leave', 'leave_admin'}:
+            if self.db.is_draw_done():
+                await self._screen(update, '🎁 Жеребьёвка уже проведена. Покинуть игру нельзя.')
+                return
+            if self.db.remove_participant(uid):
+                await self._show_menu(update, context, '✅ Вы вышли из игры. До жеребьёвки можно вернуться!')
+            else:
+                await self._screen(update, 'Не удалось выйти из игры. Возможно, вы уже вышли.')
+        elif action == 'draw':
             try:
                 assignments = self.db.perform_draw()
-                success_text = (
-                    f"✅ Жеребьевка проведена успешно!\n"
-                    f"Участников: {len(assignments)}\n\n"
-                    "Теперь можно разослать результаты участникам."
-                )
-                await query.edit_message_text(success_text)
-            except ValueError as e:
-                await query.edit_message_text(f"❌ Ошибка: {str(e)}")
-            finally:
-                # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-                await self._send_menu(chat_id, user_id, "Жеребьевка завершена. Что дальше?", context)
-        
+            except ValueError as exc:
+                await self._screen(update, f'🎲 {escape(str(exc))}')
+                return
+            await self._show_menu(update, context, f'🎉 Пары готовы! Участников: {len(assignments)}. Теперь можно разослать результаты.')
         elif action == 'send_results':
-            await self._send_results_to_all(context)
-            participants = self.db.get_all_participants()
-            await query.edit_message_text(
-                f"✅ Результаты разосланы!\n"
-                f"Отправлено сообщений: {len(participants)}"
-            )
-            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-            await self._send_menu(chat_id, user_id, "Результаты отправлены. Что дальше?", context)
-        
+            if not self.db.is_draw_done():
+                await self._screen(update, '⏳ Сначала проведите жеребьёвку.')
+                return
+            await self._screen(update, '📤 Отправляю результаты участникам…')
+            sent, failed = await self._send_results_to_all(context)
+            await self._screen(update, f'📬 <b>Рассылка завершена</b>\n\n✅ Доставлено: {sent}\n⚠️ Не доставлено: {failed}\n\nЕсли сообщение не дошло, участник может открыть «Кому я дарю?» в меню.')
         elif action == 'reset_draw':
-            success = self.db.reset_draw()
-            if success:
-                await query.edit_message_text(
-                    "✅ Жеребьевка сброшена! Можно проводить заново."
-                )
+            if self.db.reset_draw():
+                await self._show_menu(update, context, '🔄 Жеребьёвка сброшена. Участники и пожелания сохранены.')
             else:
-                await query.edit_message_text("❌ Ошибка при сбросе жеребьевки.")
-            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-        
-        elif action == 'leave':
-            await self._handle_user_leave(query, user_id, is_admin, chat_id, context)
-        
-        elif action == 'leave_admin':
-            await self._handle_admin_leave(query, user_id, chat_id, context)
-    
-    async def _handle_user_leave(self, query, user_id: str, is_admin: bool, chat_id: int, context):
-        """Обработка выхода обычного пользователя"""
-        data = self.db.load_data()
-        
-        if user_id in data["participants"]:
-            # Удаляем пользователя
-            del data["participants"][user_id]
-            
-            # Если это был администратор и есть другие участники
-            if is_admin and data["admin_id"] == user_id and data["participants"]:
-                # Назначаем нового администратора (первого в списке)
-                new_admin_id = next(iter(data["participants"]))
-                data["admin_id"] = new_admin_id
-            
-            # Если участников не осталось, сбрасываем администратора
-            if not data["participants"]:
-                data["admin_id"] = None
-                data["draw_done"] = False
-            
-            self.db.save_data(data)
-            
-            await query.edit_message_text(
-                "✅ Вы покинули Тайного Санту.\n\n"
-                "Можете вернуться в любое время!"
-            )
-            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ (теперь как незарегистрированный)
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def _handle_admin_leave(self, query, user_id: str, chat_id: int, context):
-        """Обработка выхода администратора"""
-        data = self.db.load_data()
-        
-        if user_id in data["participants"]:
-            # Удаляем администратора
-            del data["participants"][user_id]
-            
-            # Назначаем нового администратора (если есть участники)
-            if data["participants"]:
-                new_admin_id = next(iter(data["participants"]))
-                data["admin_id"] = new_admin_id
-                
-                # Уведомляем нового администратора
-                new_admin_info = data["participants"][new_admin_id]
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(new_admin_id),
-                        text="👑 Вы стали новым администратором Тайного Санты!"
-                    )
-                except Exception as e:
-                    logger.error(f"Не удалось уведомить нового администратора: {e}")
+                await self._screen(update, 'Не удалось сохранить сброс жеребьёвки. Попробуйте ещё раз.')
+        elif action == 'deadmin':
+            if self.db.remove_admin(uid):
+                await self._show_menu(update, context, '✅ Права администратора сняты. Ваше участие сохранено.')
             else:
-                data["admin_id"] = None
-                data["draw_done"] = False
-            
-            self.db.save_data(data)
-            
-            await query.edit_message_text(
-                "✅ Вы покинули Тайного Санту и передали права администратора.\n\n"
-                "Можете вернуться в любое время!"
-            )
-            # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ (теперь как незарегистрированный)
-            await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def _send_results_to_all(self, context):
-        """Рассылает результаты всем участникам"""
-        data = self.db.load_data()
-        participants = data["participants"]
-        
-        for uid, info in participants.items():
-            assigned_to_id = info.get("assigned_to")
-            if assigned_to_id and assigned_to_id in participants:
-                assigned_info = participants[assigned_to_id]
-                
-                try:
-                    message = (
-                        f"🎅 Добро пожаловать в Тайного Санту!\n\n"
-                        f"Вы дарите подарок: @{assigned_info['username']} ({assigned_info['first_name']})\n"
-                        f"🎁 Пожелания этого человека: {assigned_info['wishes']}\n\n"
-                        f"Желаем удачи в выборе подарка! 🎄"
-                    )
-                    
-                    await context.bot.send_message(
-                        chat_id=int(uid),
-                        text=message
-                    )
-                    logger.info(f"Сообщение отправлено пользователю {uid}")
-                except Exception as e:
-                    logger.error(f"Не удалось отправить сообщение {uid}: {e}")
-    
-    async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Команда помощи"""
-        user_id = str(update.effective_user.id)
-        is_admin = self.db.is_admin(user_id)
-        is_registered = self.db.get_participant(user_id) is not None
-        chat_id = update.effective_chat.id
-        
-        if is_registered:
-            if is_admin:
-                text = (
-                    "👑 Команды администратора:\n\n"
-                    "1. /start - главное меню\n"
-                    "2. /help - эта справка\n"
-                    "3. /stats - статистика\n\n"
-                    "Вы уже зарегистрированы и являетесь администратором."
-                )
-            else:
-                text = (
-                    "🎅 Помощь по боту Тайного Санты:\n\n"
-                    "Вы уже зарегистрированы как участник.\n"
-                    "Можете изменить пожелания или выйти из игры."
-                )
+                await self._screen(update, 'Не удалось снять права. Попробуйте ещё раз.')
         else:
-            text = (
-                "🎅 Помощь по боту Тайного Санты:\n\n"
-                "1. Нажмите 'Участвовать в Тайном Санте'\n"
-                "2. Отправьте свои пожелания\n"
-                "3. Ждите жеребьевки от администратора\n\n"
-                "Все вопросы к администратору игры!"
-            )
-        
-        await update.message.reply_text(text)
-        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-        await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def stats_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Команда статистики"""
-        user_id = str(update.effective_user.id)
-        is_admin = self.db.is_admin(user_id)
-        is_registered = self.db.get_participant(user_id) is not None
-        stats = self.db.get_stats()
-        chat_id = update.effective_chat.id
-        
-        text = (
-            f"📊 Статистика:\n\n"
-            f"Участников: {stats['total_participants']}\n"
-            f"Жеребьевка проведена: {'✅' if stats['draw_done'] else '❌'}\n"
-        )
-        
-        if is_registered:
-            participant = self.db.get_participant(user_id)
-            if participant.get('assigned_to'):
-                assigned_to = self.db.get_participant(participant['assigned_to'])
-                if assigned_to:
-                    text += f"\n🎁 Вы дарите подарок: @{assigned_to['username']}\n"
-        
-        if is_admin and stats['admin_id']:
-            admin_info = self.db.get_participant(stats['admin_id'])
-            if admin_info:
-                text += f"\n👑 Администратор: @{admin_info['username']}"
-        
-        await update.message.reply_text(text)
-        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-        await self._send_menu(chat_id, user_id, "Что дальше?", context)
-    
-    async def cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-        """Отмена текущего действия"""
-        user_id = str(update.effective_user.id)
-        chat_id = update.effective_chat.id
-        
-        await update.message.reply_text("❌ Действие отменено.")
-        # ОТПРАВЛЯЕМ МЕНЮ НОВЫМ СООБЩЕНИЕМ
-        await self._send_menu(chat_id, user_id, "Что дальше?", context)
-        return ConversationHandler.END
-    
-    def get_conversation_handler(self):
-        """Возвращает ConversationHandler для регистрации"""
-        return ConversationHandler(
-            entry_points=[
-                MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_wishes)
-            ],
-            states={
-                GET_WISHES: [
-                    MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_wishes)
-                ]
-            },
-            fallbacks=[CommandHandler("cancel", self.cancel)]
-        )
+            await self._show_menu(update, context, 'Эта кнопка устарела.')
+
+    async def deadmin(self, update, context):
+        self._clear_input(context)
+        await self._request_action(update, context, 'deadmin')
+
+    async def readmin(self, update, context):
+        self._clear_input(context)
+        if not Config.READMIN_CODE:
+            await self._screen(update, '🔒 Восстановление прав пока не настроено. Обратитесь к владельцу бота.')
+            return
+        if self.db.is_admin(str(update.effective_user.id)):
+            await self._show_menu(update, context, '👑 У вас уже есть права администратора.')
+            return
+        if time.monotonic() < context.user_data.get('admin_code_locked_until', 0):
+            await self._screen(update, '⏳ Слишком много попыток. Попробуйте через несколько минут.')
+            return
+        context.user_data['awaiting_admin_code'] = time.monotonic()
+        await self._screen(update, '🔐 <b>Права администратора</b>\n\nОтправьте код следующим сообщением в течение 2 минут.\n\n«Назад» или /cancel отменят ввод.')
+
+    async def _check_admin_code(self, update, context):
+        now = time.monotonic()
+        pending = context.user_data.get('awaiting_admin_code')
+        if pending is None or now - pending > self.CODE_TIMEOUT:
+            self._clear_input(context)
+            await self._screen(update, '⌛ Время ввода истекло. Запустите /readmin ещё раз.')
+            return
+        if now < context.user_data.get('admin_code_locked_until', 0):
+            self._clear_input(context)
+            await self._screen(update, '⏳ Слишком много попыток. Попробуйте через несколько минут.')
+            return
+        try:
+            await update.message.delete()
+        except TelegramError:
+            pass
+        if not Config.READMIN_CODE or not compare_digest(update.message.text.strip().encode(), Config.READMIN_CODE.encode()):
+            started = context.user_data.get('admin_code_window', 0)
+            attempts = context.user_data.get('admin_code_attempts', 0) if now - started < self.CODE_COOLDOWN else 0
+            if not attempts:
+                context.user_data['admin_code_window'] = now
+            attempts += 1
+            context.user_data['admin_code_attempts'] = attempts
+            if attempts >= self.CODE_ATTEMPTS:
+                context.user_data['admin_code_locked_until'] = now + self.CODE_COOLDOWN
+                self._clear_input(context)
+                await self._screen(update, '🔒 Пять неверных попыток. Ввод заблокирован на 5 минут.')
+            else:
+                await self._screen(update, f'🔐 Код не подошёл. Осталось попыток: {self.CODE_ATTEMPTS - attempts}.\n\nПопробуйте ещё раз или нажмите «Назад».')
+            return
+        if not self.db.add_admin(str(update.effective_user.id)):
+            await self._screen(update, 'Не удалось сохранить права. Попробуйте ещё раз.')
+            return
+        for key in ('admin_code_attempts', 'admin_code_window', 'admin_code_locked_until'):
+            context.user_data.pop(key, None)
+        await self._show_menu(update, context, '👑 Готово! Вы администратор. Права остальных администраторов сохранены.')
+
+    async def _send_results_to_all(self, context):
+        sent = failed = 0
+        for uid in self.db.get_all_participants():
+            try:
+                kwargs = dict(chat_id=int(uid), text=self._recipient_text(uid), parse_mode='HTML', reply_markup=get_back_keyboard(label='🏠 Главное меню'))
+                try:
+                    await context.bot.send_message(**kwargs)
+                except RetryAfter as exc:
+                    delay = exc.retry_after.total_seconds() if hasattr(exc.retry_after, 'total_seconds') else exc.retry_after
+                    await asyncio.sleep(delay + 0.1)
+                    await context.bot.send_message(**kwargs)
+                sent += 1
+            except Exception as exc:
+                failed += 1
+                logger.warning('Result delivery failed for %s: %s', uid, type(exc).__name__)
+            await asyncio.sleep(0.05)
+        return sent, failed

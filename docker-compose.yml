@@ -1,10 +1,16 @@
-version: '3.8'
-
 services:
   secret-santa-bot:
+    image: secret-santa-bot:reviewed
     build: .
     container_name: secret-santa-bot
     restart: unless-stopped
+    init: true
+    mem_limit: 256m
+    pids_limit: 64
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     env_file:
       - .env
     volumes:

@@ -9,6 +9,9 @@ def setup_logging(level: str = "INFO") -> logging.Logger:
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
         level=log_level
     )
+    # HTTP request URLs contain the Telegram bot token.
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    logging.getLogger('httpcore').setLevel(logging.WARNING)
     
     return logging.getLogger(__name__)
 

@@ -1,0 +1,10 @@
+# Deployment override for deathlab: the DNS-selected Telegram endpoint and
+# Docker Hub CDN time out from this server. TLS certificate checks stay enabled.
+services:
+  secret-santa-bot:
+    build:
+      context: .
+      args:
+        PYTHON_IMAGE: mirror.gcr.io/library/python:3.12-slim
+    extra_hosts:
+      - "api.telegram.org:149.154.167.220"

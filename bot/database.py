@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 from typing import Dict, List, Optional
 from datetime import datetime
 
@@ -21,13 +22,18 @@ class SecretSantaDatabase:
         if os.path.exists(self.file_path):
             try:
                 with open(self.file_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
+                    data = json.load(f)
+                if 'admin_ids' not in data:
+                    data['admin_ids'] = [str(data['admin_id'])] if data.get('admin_id') else []
+                data['admin_ids'] = list(dict.fromkeys(str(uid) for uid in data['admin_ids']))
+                return data
             except (json.JSONDecodeError, IOError) as e:
-                print(f"Ошибка загрузки данных: {e}")
+                raise RuntimeError("Не удалось прочитать данные игры; файл сохранён без изменений") from e
         
         return {
             "participants": {},
             "admin_id": None,
+            "admin_ids": [],
             "draw_done": False,
             "created_at": datetime.now().isoformat(),
             "last_modified": datetime.now().isoformat()
@@ -35,31 +41,46 @@ class SecretSantaDatabase:
     
     def save_data(self, data: Dict) -> bool:
         """Сохраняет данные в файл"""
+        temporary_path = None
         try:
+            # Keep the legacy primary-admin field readable by older tooling.
+            data['admin_id'] = next(iter(data['admin_ids']), None)
             data["last_modified"] = datetime.now().isoformat()
-            with open(self.file_path, 'w', encoding='utf-8') as f:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                             dir=os.path.dirname(self.file_path) or '.',
+                                             delete=False) as f:
+                temporary_path = f.name
                 json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, self.file_path)
             return True
         except IOError as e:
             print(f"Ошибка сохранения данных: {e}")
             return False
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
     
     def add_participant(self, user_id: str, username: str, 
                        first_name: str, wishes: str) -> bool:
         """Добавляет участника"""
         data = self.load_data()
+        if data.get("draw_done"):
+            return False
+        first_participant = not data['participants']
         
         data["participants"][user_id] = {
-            "username": username or first_name,
+            "username": username,
             "first_name": first_name,
             "wishes": wishes,
             "assigned_to": None,
-            "joined_at": datetime.now().isoformat()
+            "joined_at": data['participants'].get(user_id, {}).get('joined_at', datetime.now().isoformat())
         }
         
         # Первый участник становится администратором
-        if not data["admin_id"]:
-            data["admin_id"] = user_id
+        if first_participant and not data["admin_ids"]:
+            data["admin_ids"] = [user_id]
         
         return self.save_data(data)
     
@@ -76,7 +97,26 @@ class SecretSantaDatabase:
     def is_admin(self, user_id: str) -> bool:
         """Проверяет, является ли пользователь администратором"""
         data = self.load_data()
-        return data.get("admin_id") == user_id
+        return user_id in data['admin_ids']
+
+    def get_admin_ids(self) -> List[str]:
+        return self.load_data()['admin_ids']
+
+    def add_admin(self, user_id: str) -> bool:
+        """Добавляет администратора без изменения участников и жеребьёвки."""
+        data = self.load_data()
+        if user_id in data['admin_ids']:
+            return True
+        data['admin_ids'].append(user_id)
+        return self.save_data(data)
+
+    def remove_admin(self, user_id: str) -> bool:
+        """Снимает права только у выбранного пользователя, не меняя участие."""
+        data = self.load_data()
+        if user_id not in data['admin_ids']:
+            return False
+        data['admin_ids'].remove(user_id)
+        return self.save_data(data)
     
     def is_draw_done(self) -> bool:
         """Проверяет, проведена ли жеребьевка"""
@@ -87,6 +127,8 @@ class SecretSantaDatabase:
         """Проводит жеребьевку и возвращает распределение"""
         data = self.load_data()
         participants = data["participants"]
+        if data.get("draw_done"):
+            raise ValueError("Жеребьевка уже проведена")
         
         if len(participants) < 2:
             raise ValueError("Нужно как минимум 2 участника")
@@ -119,7 +161,8 @@ class SecretSantaDatabase:
             assignments[uid] = assigned_id
         
         data["draw_done"] = True
-        self.save_data(data)
+        if not self.save_data(data):
+            raise ValueError("Не удалось сохранить результаты жеребьевки")
         
         return assignments
     
@@ -140,6 +183,7 @@ class SecretSantaDatabase:
             "total_participants": len(participants),
             "draw_done": data.get("draw_done", False),
             "admin_id": data.get("admin_id"),
+            "admin_ids": data['admin_ids'],
             "created_at": data.get("created_at"),
             "last_modified": data.get("last_modified")
         }
@@ -147,6 +191,8 @@ class SecretSantaDatabase:
     def remove_participant(self, user_id: str) -> bool:
         """Удаляет участника"""
         data = self.load_data()
+        if data.get("draw_done"):
+            return False
         
         if user_id not in data["participants"]:
             return False
@@ -155,14 +201,13 @@ class SecretSantaDatabase:
         del data["participants"][user_id]
         
         # Если это был администратор и есть другие участники
-        if data.get("admin_id") == user_id and data["participants"]:
-            # Назначаем нового администратора (первого в списке)
-            new_admin_id = next(iter(data["participants"]))
-            data["admin_id"] = new_admin_id
+        if user_id in data['admin_ids']:
+            data['admin_ids'].remove(user_id)
+            if not data['admin_ids'] and data['participants']:
+                data['admin_ids'].append(next(iter(data['participants'])))
         
         # Если участников не осталось, сбрасываем администратора
         if not data["participants"]:
-            data["admin_id"] = None
             data["draw_done"] = False
         
         return self.save_data(data)

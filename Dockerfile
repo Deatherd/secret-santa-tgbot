@@ -1,11 +1,9 @@
-FROM python:3.11-slim
+ARG PYTHON_IMAGE=python:3.12-slim
+FROM ${PYTHON_IMAGE}
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
-
-# Устанавливаем системные зависимости
-RUN apt-get update && apt-get install -y \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
 
 # Копируем зависимости
 COPY requirements.txt .
@@ -13,7 +11,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Копируем код
 COPY bot/ ./bot/
-COPY data/ ./data/
+RUN mkdir -p /app/data && chown 1000:1000 /app/data
+
+USER 1000:1000
 
 # Создаем том для данных
 VOLUME /app/data
