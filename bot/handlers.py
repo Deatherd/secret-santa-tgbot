@@ -198,7 +198,7 @@ class BotHandlers:
         participant = data['participants'].get(uid)
         recipient = data['participants'].get(participant.get('assigned_to')) if participant else None
         if not participant:
-            return '🎁 Чтобы получить пару, сначала запишитесь в игру.'
+            return '🎁 Чтобы узнать, кому вы дарите подарок, сначала запишитесь в игру.'
         if not data['draw_done'] or not recipient:
             return '⏳ <b>Пока это секрет</b>\n\nАдминистратор ещё не провёл жеребьёвку. Возвращайтесь позже!'
         return f'🎁 <b>Вы дарите подарок</b>\n\n{person(participant["assigned_to"], recipient)}\n\n<b>Пожелания</b>\n{escape(recipient["wishes"])}\n\nПусть подарок станет приятным сюрпризом! 🎄'
@@ -222,13 +222,13 @@ class BotHandlers:
             '1. Нажмите «Участвовать в Тайном Санте».\n'
             '2. Расскажите, какой подарок вас порадует.\n'
             '3. Дождитесь жеребьёвки — у каждого будет свой получатель.\n'
-            '4. Посмотрите пару в «Кому я дарю?» и приготовьте сюрприз!\n\n'
+            '4. Узнайте своего получателя в «Кому я дарю?» и приготовьте сюрприз!\n\n'
             'До жеребьёвки можно менять пожелания и выходить из игры. После — состав фиксируется.\n\n'
             '<b>Команды</b>\n/start — главное меню\n/help — эта справка\n/stats — статистика\n/cancel — отменить ввод\n\n'
             'Администраторов может быть несколько. Они проводят и сбрасывают жеребьёвку, рассылают результаты.'
         )
         if self.db.is_admin(str(update.effective_user.id)):
-            text += '\n\n<b>Администратору</b>\n/readmin — получить права по коду\n/deadmin — снять с себя права\n📜 Логи — события игры без пожеланий и пар.'
+            text += '\n\n<b>Администратору</b>\n/readmin — получить права по коду\n/deadmin — снять с себя права\n📜 Логи — события игры без пожеланий и назначений получателей.'
         await self._screen(update, text)
 
     async def _logs(self, update, page=0):
@@ -240,7 +240,7 @@ class BotHandlers:
         page_size = 8
         pages = max(1, (len(events) + page_size - 1) // page_size)
         page = max(0, min(page, pages - 1))
-        text = f'📜 <b>Логи игры</b>\nСобытий: {len(events)} · время UTC\nПожелания, коды и пары не записываются.\n\n'
+        text = f'📜 <b>Логи игры</b>\nСобытий: {len(events)} · время UTC\nПожелания, коды и назначения получателей не записываются.\n\n'
         for event in list(reversed(events))[page * page_size:(page + 1) * page_size]:
             stamp = escape(event['at'][:19].replace('T', ' '))
             label = EVENT_NAMES.get(event['kind'], 'Событие игры')
@@ -286,11 +286,11 @@ class BotHandlers:
             if not data['draw_done']:
                 await self._screen(update, '⏳ Сначала проведите жеребьёвку.')
                 return
-            text = (f'📤 <b>Разослать результаты?</b>\n\nКаждый из {len(data["participants"])} участников получит свою пару и пожелания. Повторная рассылка отправит те же результаты.'
-                    if action == 'send_results' else '🔄 <b>Сбросить жеребьёвку?</b>\n\nТекущие пары будут удалены. Участники и пожелания сохранятся. Если результаты уже отправлены, предупредите участников о сбросе.')
+            text = (f'📤 <b>Разослать результаты?</b>\n\nКаждый из {len(data["participants"])} участников узнает своего получателя подарка и его пожелания. Повторная рассылка отправит те же результаты.'
+                    if action == 'send_results' else '🔄 <b>Сбросить жеребьёвку?</b>\n\nТекущие назначения получателей будут удалены. Участники и пожелания сохранятся. Если результаты уже отправлены, предупредите участников о сбросе.')
             target = action
         else:
-            text = '👑 <b>Снять с себя права администратора?</b>\n\nВаше участие, пожелания и пара сохранятся. Права остальных администраторов останутся.'
+            text = '👑 <b>Снять с себя права администратора?</b>\n\nВаше участие, пожелания и назначенный получатель подарка сохранятся. Права остальных администраторов останутся.'
             if len(data['admin_ids']) == 1:
                 text += '\n\nВы последний администратор. Для дальнейшего управления нужно будет получить права через /readmin.'
             target = 'deadmin'
@@ -315,7 +315,7 @@ class BotHandlers:
             except ValueError as exc:
                 await self._screen(update, f'🎲 {escape(str(exc))}')
                 return
-            await self._show_menu(update, context, f'🎉 Пары готовы! Участников: {len(assignments)}. Теперь можно разослать результаты.')
+            await self._show_menu(update, context, f'🎉 Получатели подарков определены! Участников: {len(assignments)}. Теперь можно разослать результаты.')
         elif action == 'send_results':
             if not self.db.is_draw_done():
                 await self._screen(update, '⏳ Сначала проведите жеребьёвку.')
